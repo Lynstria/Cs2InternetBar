@@ -2,6 +2,7 @@ namespace Cibo
 {
     using System;
     using System.Diagnostics;
+    using System.IO;
     using System.Security;
     using System.ServiceProcess;
     using System.Text;
@@ -104,6 +105,7 @@ namespace Cibo
             failures += SetRegValue(RegistryHive.LocalMachine, gameTasks, "GPU Priority", 8, RegistryValueKind.DWord);
             failures += SetRegValue(RegistryHive.LocalMachine, gameTasks, "Priority", 6, RegistryValueKind.DWord);
             failures += SetRegValue(RegistryHive.LocalMachine, gameTasks, "Scheduling Category", "High", RegistryValueKind.String);
+            failures += SetRegValue(RegistryHive.LocalMachine, gameTasks, "SFIO Priority", "High", RegistryValueKind.String);
 
             failures += SetRegValue(RegistryHive.CurrentUser, @"System\GameConfigStore", "GameDVR_Enabled", 0, RegistryValueKind.DWord);
             failures += SetRegValue(RegistryHive.LocalMachine, @"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 0, RegistryValueKind.DWord);
@@ -169,17 +171,26 @@ namespace Cibo
                     int updated = 0;
                     for (int i = 0; i < subKeys.Length; i++)
                     {
-                        string subPath = interfacesPath + "\\" + subKeys[i];
-                        int subFail = 0;
-                        subFail += SetRegValue(RegistryHive.LocalMachine, subPath, "TcpAckFrequency", 1, RegistryValueKind.DWord);
-                        subFail += SetRegValue(RegistryHive.LocalMachine, subPath, "TCPNoDelay", 1, RegistryValueKind.DWord);
-                        if (subFail == 0)
+                        try
                         {
-                            updated++;
+                            using (RegistryKey subKey = interfacesKey.OpenSubKey(subKeys[i], true))
+                            {
+                                if (subKey == null)
+                                {
+                                    Console.WriteLine("  [!] Failed to open TCP interface key: " + subKeys[i]);
+                                    failures++;
+                                    continue;
+                                }
+
+                                subKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
+                                subKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
+                                updated++;
+                            }
                         }
-                        else
+                        catch (Exception ex)
                         {
-                            failures += subFail;
+                            Console.WriteLine("  [!] Registry error (" + subKeys[i] + "): " + ex.Message);
+                            failures++;
                         }
                     }
                     Console.WriteLine(string.Format("  [OK] TCP Nagle/Ack disabled on {0} network interface(s).", updated));
@@ -277,14 +288,14 @@ namespace Cibo
 
         private static int ApplyPowerTweaks()
         {
-            int failures = 0;
+            int powerWarnings = 0;
             string activeScheme = "SCHEME_CURRENT";
             string ultimateGuid = FindUltimatePerformanceGuid();
 
             if (string.IsNullOrEmpty(ultimateGuid))
             {
                 string dupOut;
-                int dupCode = RunProcess("powercfg.exe", "-duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61", out dupOut);
+                int dupCode = RunProcess("powercfg.exe", "/duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61", out dupOut);
                 if (dupCode == 0 && !string.IsNullOrEmpty(dupOut))
                 {
                     Match m = Regex.Match(dupOut, @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
@@ -298,7 +309,7 @@ namespace Cibo
             if (!string.IsNullOrEmpty(ultimateGuid))
             {
                 string actOut;
-                if (RunProcess("powercfg.exe", "-setactive " + ultimateGuid, out actOut) == 0)
+                if (RunProcess("powercfg.exe", "/setactive " + ultimateGuid, out actOut) == 0)
                 {
                     activeScheme = ultimateGuid;
                     Console.WriteLine("  [OK] Activated Ultimate Performance scheme: " + ultimateGuid);
@@ -311,21 +322,33 @@ namespace Cibo
             }
 
             string cmdOut;
-            failures += RunProcess("powercfg.exe", "/setacvalueindex " + activeScheme + " SUB_PROCESSOR PROCTHROTTLEMIN 100", out cmdOut) == 0 ? 0 : 1;
-            failures += RunProcess("powercfg.exe", "/setacvalueindex " + activeScheme + " SUB_PROCESSOR PROCTHROTTLEMAX 100", out cmdOut) == 0 ? 0 : 1;
-            failures += RunProcess("powercfg.exe", "/setacvalueindex " + activeScheme + " SUB_PROCESSOR CPMINCORES 100", out cmdOut) == 0 ? 0 : 1;
-            failures += RunProcess("powercfg.exe", "/setactive SCHEME_CURRENT", out cmdOut) == 0 ? 0 : 1;
+            if (RunProcess("powercfg.exe", "/setacvalueindex " + activeScheme + " SUB_PROCESSOR PROCTHROTTLEMIN 100", out cmdOut) != 0)
+            {
+                powerWarnings++;
+            }
+            if (RunProcess("powercfg.exe", "/setacvalueindex " + activeScheme + " SUB_PROCESSOR PROCTHROTTLEMAX 100", out cmdOut) != 0)
+            {
+                powerWarnings++;
+            }
+            if (RunProcess("powercfg.exe", "/setacvalueindex " + activeScheme + " SUB_PROCESSOR CPMINCORES 100", out cmdOut) != 0)
+            {
+                powerWarnings++;
+            }
+            if (RunProcess("powercfg.exe", "/setactive " + activeScheme, out cmdOut) != 0)
+            {
+                powerWarnings++;
+            }
 
-            if (failures == 0)
+            if (powerWarnings == 0)
             {
                 Console.WriteLine("  [OK] Power plan processor throttle/core parking set to 100%.");
             }
             else
             {
-                Console.WriteLine("  [!] Some powercfg settings could not be applied (Modern Standby or policy restriction).");
+                Console.WriteLine("  [WARN] Some powercfg settings could not be applied (Modern Standby or policy restriction).");
             }
 
-            return failures;
+            return 0;
         }
 
         private static string FindUltimatePerformanceGuid()
@@ -339,7 +362,8 @@ namespace Cibo
             string[] lines = listOut.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             for (int i = 0; i < lines.Length; i++)
             {
-                if (lines[i].IndexOf("Ultimate Performance", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (lines[i].IndexOf("e9a42b02-d5df-448d-aa00-03f14749eb61", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    lines[i].IndexOf("Ultimate Performance", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     Match m = Regex.Match(lines[i], @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
                     if (m.Success)
@@ -378,13 +402,14 @@ namespace Cibo
                         netshArgs[i].IndexOf("rsc", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         netshArgs[i].IndexOf("heuristics", StringComparison.OrdinalIgnoreCase) >= 0;
 
+                    string flatOut = (output ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
                     if (isOptional)
                     {
-                        Console.WriteLine("  [WARN] netsh unsupported (" + netshArgs[i] + "): " + output.Trim());
+                        Console.WriteLine("  [WARN] netsh unsupported (" + netshArgs[i] + "): " + flatOut);
                     }
                     else
                     {
-                        Console.WriteLine("  [!] netsh failed (" + netshArgs[i] + "): " + output.Trim());
+                        Console.WriteLine("  [!] netsh failed (" + netshArgs[i] + "): " + flatOut);
                         failures++;
                     }
                 }
@@ -445,13 +470,25 @@ namespace Cibo
             }
         }
 
-        private static int RunProcess(string fileName, string arguments, out string output)
+        private static int RunProcess(string exeName, string arguments, out string output)
         {
             output = string.Empty;
             try
             {
+                string resolvedExe = exeName;
+                if (!string.IsNullOrEmpty(exeName) &&
+                    !Path.IsPathRooted(exeName) &&
+                    string.Equals(Path.GetFileName(exeName), exeName, StringComparison.Ordinal))
+                {
+                    string sysPath = Path.Combine(Environment.SystemDirectory, exeName);
+                    if (File.Exists(sysPath))
+                    {
+                        resolvedExe = sysPath;
+                    }
+                }
+
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = fileName;
+                psi.FileName = resolvedExe;
                 psi.Arguments = arguments;
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;
@@ -465,7 +502,15 @@ namespace Cibo
                         return -1;
                     }
 
+                    StringBuilder stdoutBuilder = new StringBuilder();
                     StringBuilder stderrBuilder = new StringBuilder();
+                    proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null)
+                        {
+                            stdoutBuilder.AppendLine(e.Data);
+                        }
+                    };
                     proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
                     {
                         if (e.Data != null)
@@ -473,11 +518,26 @@ namespace Cibo
                             stderrBuilder.AppendLine(e.Data);
                         }
                     };
+                    proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
 
-                    string stdout = proc.StandardOutput.ReadToEnd();
+                    bool exited = proc.WaitForExit(15000);
+                    if (!exited)
+                    {
+                        try
+                        {
+                            proc.Kill();
+                        }
+                        catch
+                        {
+                        }
+                        output = "Timed out";
+                        return -1;
+                    }
+
                     proc.WaitForExit();
 
+                    string stdout = stdoutBuilder.ToString().TrimEnd();
                     string stderr = stderrBuilder.ToString().TrimEnd();
                     output = string.IsNullOrEmpty(stderr) ? stdout : (stdout + Environment.NewLine + stderr);
                     return proc.ExitCode;
